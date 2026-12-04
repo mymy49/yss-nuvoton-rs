@@ -9,4 +9,4 @@ m251 = []
 m480 = []
 
 [dependencies]
-yss = { path = "../yss-rs" }
+yss = { git = "https://github.com/mymy49/yss-rs", branch = "Add_scheduler" }
