@@ -12,33 +12,12 @@
 //!
 //! - Author: Yoon-Ki Hong
 
-use core::ptr;
-use yss::drv::{Drv, DrvBase, DrvSetup, Gpio, modify_field, set_bit};
+use yss::drv::{Drv, DrvBase, DrvSetup, Gpio};
 
-/// Base address of the M251 System Manager (SYS) register block.
+use crate::reg::gpio::{GpioPdioRegs, GpioPortRegs};
+use crate::reg::sys::SysRegs;
 #[cfg(feature = "m251")]
-const SYS_BASE: usize = 0x4000_0000;
-
-/// Address of `SYS_GPA_MFPL` (8 bytes per port: `MFPL` at `+0x00`, `MFPH` at `+0x04`).
-#[cfg(feature = "m251")]
-const SYS_GPA_MFPL: usize = SYS_BASE + 0x0030;
-
-/// Address of `SYS_GPA_MFOS` (4 bytes per port).
-#[cfg(feature = "m251")]
-const SYS_GPA_MFOS: usize = SYS_BASE + 0x0080;
-
-/// Base address of the M251 GPIO register block (`0x40` bytes per port).
-#[cfg(feature = "m251")]
-const GPIO_BASE: usize = 0x4000_4000;
-
-/// Register offset of `Px_MODE` within a GPIO port block.
-const GPIO_MODE_OFFSET: usize = 0x00;
-
-/// Register offset of `Px_SLEWCTL` within a GPIO port block.
-const GPIO_SLEWCTL_OFFSET: usize = 0x28;
-
-/// Offset from a GPIO port base to its atomic Pin Data I/O (`Pxn_PDIO`) array.
-const GPIO_PDIO_OFFSET: usize = 0x800;
+use crate::reg::{GPIO_BASE, GPIO_PDIO_OFFSET, GPIO_PORT_STRIDE, SYS_BASE};
 
 /// Error type returned by [`NuvotonGpio`] operations.
 ///
@@ -118,7 +97,7 @@ pub enum SlewRate
 ///
 /// ```no_run
 /// use yss::drv::{Drv, Gpio};
-/// use yss_nuvoton::gpio::{NuvotonGpio, OutputConfig, Port, SlewRate};
+/// use yss_nuvoton::driver::gpio::{NuvotonGpio, OutputConfig, Port, SlewRate};
 ///
 /// let pb = NuvotonGpio::new(Port::PB);
 /// let _ = pb.lock().set_as_output(
@@ -155,8 +134,8 @@ impl Default for OutputConfig
 
 /// Concrete GPIO port driver for Nuvoton NuMicro MCUs.
 ///
-/// Implements [`yss::drv::Gpio`] using direct MMIO register access for `MODE`,
-/// `SLEWCTL`, `SYS_GPx_MFPL/H`, `SYS_GPx_MFOS`, and atomic `PDIO` writes.
+/// Implements [`yss::drv::Drv`] and [`yss::drv::Gpio`] using typed MMIO register
+/// blocks (`GpioPortRegs`, `GpioPdioRegs`, `SysRegs`).
 ///
 /// # Notes
 ///
@@ -165,14 +144,12 @@ pub struct NuvotonGpio
 {
 	/// Embedded base driver providing mutex locking and hardware hooks.
 	drv: DrvBase,
-	/// Base address of the GPIO port register block (`Px_MODE`).
+	/// Zero-based port index (`0..=5` for `PA`..`PF`).
+	port_idx: usize,
+	/// Base address of this port's [`GpioPortRegs`] block.
 	port_base: usize,
-	/// Base address of the atomic pin data I/O register array (`Px0_PDIO`).
+	/// Base address of this port's [`GpioPdioRegs`] block.
 	pdio_base: usize,
-	/// Address of `SYS_GPx_MFPL` for this port (`MFPH` is at `mfp_base + 4`).
-	mfp_base: usize,
-	/// Address of `SYS_GPx_MFOS` for this port.
-	mfos_addr: usize,
 }
 
 impl NuvotonGpio
@@ -215,16 +192,37 @@ impl NuvotonGpio
 	#[inline]
 	pub const fn with_setup(port: Port, setup: DrvSetup) -> Self
 	{
-		let idx = port as usize;
-		let port_base = GPIO_BASE + (idx * 0x40);
+		let port_idx = port as usize;
+		let port_base = GPIO_BASE + (port_idx * GPIO_PORT_STRIDE);
 		Self
 		{
 			drv: DrvBase::new(setup),
+			port_idx,
 			port_base,
 			pdio_base: port_base + GPIO_PDIO_OFFSET,
-			mfp_base: SYS_GPA_MFPL + (idx * 0x08),
-			mfos_addr: SYS_GPA_MFOS + (idx * 0x04),
 		}
+	}
+
+	/// Returns a reference to this port's memory-mapped [`GpioPortRegs`].
+	#[inline]
+	unsafe fn port_regs(&self) -> &GpioPortRegs
+	{
+		unsafe { &*(self.port_base as *const GpioPortRegs) }
+	}
+
+	/// Returns a reference to this port's memory-mapped [`GpioPdioRegs`].
+	#[inline]
+	unsafe fn pdio_regs(&self) -> &GpioPdioRegs
+	{
+		unsafe { &*(self.pdio_base as *const GpioPdioRegs) }
+	}
+
+	/// Returns a reference to the global [`SysRegs`] block.
+	#[cfg(feature = "m251")]
+	#[inline]
+	unsafe fn sys_regs() -> &'static SysRegs
+	{
+		unsafe { &*(SYS_BASE as *const SysRegs) }
 	}
 }
 
@@ -258,10 +256,9 @@ impl Gpio for NuvotonGpio
 	{
 		if pin <= 15
 		{
-			let pdio_addr = (self.pdio_base + ((pin as usize) * 4)) as *mut u32;
 			unsafe
 			{
-				ptr::write_volatile(pdio_addr, data as u32);
+				self.pdio_regs().pdio[pin as usize].write(data as u32);
 			}
 		}
 	}
@@ -294,34 +291,33 @@ impl Gpio for NuvotonGpio
 
 		let pin_u32 = pin as u32;
 		let mode_shift = pin_u32 << 1;
-		let mfp_reg_addr = self.mfp_base + (((pin >> 3) as usize) * 4);
+		let mfp_half = (pin >> 3) as usize;
 		let mfp_shift = (pin_u32 & 0x07) << 2;
 
 		critical_section::with(|_|
 		{
 			unsafe
 			{
+				let port = self.port_regs();
+				let sys = Self::sys_regs();
+
 				// 1. Clear MFOS bit to push-pull default for the pin.
-				set_bit(self.mfos_addr, false, pin_u32);
+				sys.gp_mfos[self.port_idx].modify(|v| v & !(1 << pin_u32));
 
 				// 2. Configure output slew rate in Px_SLEWCTL.
-				modify_field(
-					self.port_base + GPIO_SLEWCTL_OFFSET,
-					0x03 << mode_shift,
-					config.slewrate as u32,
-					mode_shift,
-				);
+				port.slewctl.modify(|v|
+				{
+					(v & !(0x03 << mode_shift)) | ((config.slewrate as u32) << mode_shift)
+				});
 
 				// 3. Select GPIO alternate function (0x0) in SYS_GPx_MFPL/H.
-				modify_field(mfp_reg_addr, 0x0F << mfp_shift, 0, mfp_shift);
+				sys.gp_mfp[self.port_idx][mfp_half].modify(|v| v & !(0x0F << mfp_shift));
 
 				// 4. Program output drive mode in Px_MODE.
-				modify_field(
-					self.port_base + GPIO_MODE_OFFSET,
-					0x03 << mode_shift,
-					config.otype as u32,
-					mode_shift,
-				);
+				port.mode.modify(|v|
+				{
+					(v & !(0x03 << mode_shift)) | ((config.otype as u32) << mode_shift)
+				});
 			}
 		});
 

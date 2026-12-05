@@ -14,8 +14,14 @@
 
 #![no_std]
 
-/// Nuvoton GPIO peripheral driver implementation.
-pub mod gpio;
+/// Hardware MMIO register block definitions.
+pub(crate) mod reg;
+
+/// Peripheral driver implementations (`driver::gpio`, etc.).
+pub mod driver;
+
+/// Global peripheral driver instances (`instance::GPIO_A`, etc.).
+pub mod instance;
 
 /// Re-exported GPIO driver types.
-pub use gpio::{GpioError, NuvotonGpio, OutputConfig, OutputType, Port, SlewRate};
+pub use driver::gpio::{GpioError, NuvotonGpio, OutputConfig, OutputType, Port, SlewRate};

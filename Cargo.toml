@@ -10,4 +10,5 @@ m480 = []
 
 [dependencies]
 critical-section = "1.2"
+volatile-register = "0.2"
 yss = { git = "https://github.com/mymy49/yss-rs", branch = "Add_scheduler" }
